@@ -1,0 +1,55 @@
+image: python:3.11-slim
+
+stages:
+  - lint
+  - test
+  - terraform_validate
+  - deploy
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PYTHONUNBUFFERED: "1"
+  TF_IN_AUTOMATION: "true"
+
+cache:
+  paths:
+    - .cache/pip
+
+before_script:
+  - python --version
+  - pip install --upgrade pip
+  - pip install -r requirements.txt
+
+lint:
+  stage: lint
+  script:
+    - ruff check .
+    - black --check .
+
+unit_tests:
+  stage: test
+  script:
+    - pytest -q tests
+
+dag_tests:
+  stage: test
+  script:
+    - pytest -q airflow/tests
+
+terraform_validate:
+  image: hashicorp/terraform:1.8
+  stage: terraform_validate
+  before_script: []
+  script:
+    - cd terraform
+    - terraform init -backend=false
+    - terraform fmt -check -recursive
+    - terraform validate
+
+deploy_infra:
+  image: google/cloud-sdk:slim
+  stage: deploy
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - echo "Add authenticated terraform apply / DAG deployment steps here."

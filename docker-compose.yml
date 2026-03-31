@@ -1,0 +1,151 @@
+x-common-env: &common-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__LOAD_EXAMPLES: ${AIRFLOW__CORE__LOAD_EXAMPLES:-False}
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+  AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+  AIRFLOW_UID: ${AIRFLOW_UID:-50000}
+
+
+  GCP_PROJECT_ID: ${GCP_PROJECT_ID}
+  GCP_CONN_ID: ${GCP_CONN_ID:-google_cloud_default}
+  GCS_BUCKET: ${GCS_BUCKET}
+  BQ_DATASET: ${BQ_DATASET}
+  BQ_LOCATION: ${BQ_LOCATION:-US}
+  RAW_TABLE_ID: ${RAW_TABLE_ID:-raw_orders}
+  BQ_WRITE_DISPOSITION: ${BQ_WRITE_DISPOSITION:-WRITE_TRUNCATE}
+
+  RAW_GCS_OBJECT: ${RAW_GCS_OBJECT:-raw/us_retail/SampleSuperstore.csv}
+  CURATED_GCS_PREFIX: ${CURATED_GCS_PREFIX:-processed/us_retail}
+
+  RAW_LOCAL_PATH: ${RAW_LOCAL_PATH:-/opt/project/data/raw/SampleSuperstore.csv}
+  CURATED_LOCAL_PATH: ${CURATED_LOCAL_PATH:-/opt/project/data/curated/us_retail}
+
+  SPARK_MASTER_URL: ${SPARK_MASTER_URL:-spark://spark-master:7077}
+
+  GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-/opt/airflow/keys/gcp-sa.json}
+
+  KAGGLE_USERNAME: ${KAGGLE_USERNAME}
+  KAGGLE_KEY: ${KAGGLE_KEY}
+  DATASET_FILENAME: ${DATASET_FILENAME:-SampleSuperstore.csv}
+
+  JSON_LOG_DIR: ${JSON_LOG_DIR:-/opt/airflow/logs/pipeline}
+  ENABLE_GCP_CLOUD_LOGGING: ${ENABLE_GCP_CLOUD_LOGGING:-false}
+  PIPELINE_NAME: ${PIPELINE_NAME:-us_retail_batch_pipeline}
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  airflow-init:
+    build: .
+    working_dir: /opt/airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+    command: >
+      bash -lc "
+      sleep 10 &&
+      airflow db migrate &&
+      airflow users create
+      --role Admin
+      --username admin
+      --password admin
+      --firstname Air
+      --lastname Flow
+      --email admin@example.com || true
+
+      if ! airflow connections get \"${GCP_CONN_ID}\" >/dev/null 2>&1; then
+        airflow connections add \"${GCP_CONN_ID}\" --conn-uri \"google-cloud-platform://?extra__google_cloud_platform__project=${GCP_PROJECT_ID}&extra__google_cloud_platform__key_path=${GOOGLE_APPLICATION_CREDENTIALS}\"
+      fi
+      "
+    volumes:
+      - .:/opt/project
+      - ./keys:/opt/airflow/keys:ro
+
+  airflow-webserver:
+    build: .
+    working_dir: /opt/airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_started
+    environment:
+      <<: *common-env
+    command: airflow webserver
+    ports:
+      - "8080:8080"
+    volumes:
+      - .:/opt/project
+      - ./airflow_dags/dags:/opt/airflow/dags
+      - ./keys:/opt/airflow/keys:ro
+
+  airflow-scheduler:
+    build: .
+    working_dir: /opt/airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_started
+    environment:
+      <<: *common-env
+    command: airflow scheduler
+    volumes:
+      - .:/opt/project
+      - ./airflow_dags/dags:/opt/airflow/dags
+      - ./keys:/opt/airflow/keys:ro
+
+  spark-master:
+    image: spark:3.5.1-python3
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "7077:7077"
+      - "8081:8080"
+    volumes:
+      - .:/opt/project
+
+  spark-worker:
+    image: spark:3.5.1-python3
+    hostname: spark-worker
+    depends_on:
+      - spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_MEMORY: "2G"
+      SPARK_WORKER_WEBUI_PORT: "8081"
+    ports:
+      - "8082:8081"
+    volumes:
+      - .:/opt/project
+
+volumes:
+  postgres_data:
